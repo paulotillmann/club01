@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from "react"
+import React, { useState, useEffect, useRef, useMemo, useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../context/AuthContext.jsx"
 import {
@@ -65,6 +65,16 @@ const formatYMD = (dateObj) => {
   const mm = String(dateObj.getMonth() + 1).padStart(2, "0")
   const dd = String(dateObj.getDate()).padStart(2, "0")
   return `${yyyy}-${mm}-${dd}`
+}
+
+const getGridDateRange = (monthKey) => {
+  const [y, m] = String(monthKey).split("-").map(Number)
+  const startObj = new Date(y, (m - 1) - 1, 1)
+  const endObj = new Date(y, (m - 1) + 2, 0)
+  return {
+    startDate: `${formatYMD(startObj)}T00:00`,
+    endDate: `${formatYMD(endObj)}T23:59`
+  }
 }
 
 const addDaysYMD = (ymd, days) => {
@@ -198,6 +208,13 @@ export default function AgendaGrid() {
   // Data selecionada (formato YYYY-MM-DD)
   const todayStr = getTodayStr()
   const [selectedDate, setSelectedDate] = useState(todayStr)
+  const selectedMonthKey = selectedDate ? selectedDate.slice(0, 7) : todayStr.slice(0, 7)
+  const selectedMonthRef = useRef(selectedMonthKey)
+
+  const reloadAppointments = useCallback(async (monthKey = selectedMonthRef.current) => {
+    const appts = await appointmentsApi.getAll(getGridDateRange(monthKey))
+    setAppointments(appts || [])
+  }, [])
 
   // Modal State
   const [isAppointmentModalOpen, setIsAppointmentModalOpen] = useState(false)
@@ -319,8 +336,7 @@ export default function AgendaGrid() {
       setIsCancelRangeModalOpen(false)
 
       // Recarregar agendamentos
-      const appts = await appointmentsApi.getAll()
-      setAppointments(appts || [])
+      await reloadAppointments()
     } catch (err) {
       setCancelError(err.message)
     } finally {
@@ -357,6 +373,25 @@ export default function AgendaGrid() {
   const [successMsg, setSuccessMsg] = useState("")
 
   useEffect(() => {
+    selectedMonthRef.current = selectedMonthKey
+    if (!user) return
+
+    let cancelled = false
+    appointmentsApi
+      .getAll(getGridDateRange(selectedMonthKey))
+      .then((appts) => {
+        if (!cancelled) setAppointments(appts || [])
+      })
+      .catch((err) => {
+        console.error("Erro ao carregar agendamentos do período na agenda grid:", err)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [user, selectedMonthKey])
+
+  useEffect(() => {
     if (!user) {
       navigate("/login")
       return
@@ -364,8 +399,7 @@ export default function AgendaGrid() {
 
     async function fetchData() {
       try {
-        const [appts, srvs, loadedBarbers, custs, prodsData, sales, cData] = await Promise.all([
-          appointmentsApi.getAll(),
+        const [srvs, loadedBarbers, custs, prodsData, sales, cData] = await Promise.all([
           servicesApi.getAll(),
           barbersApi.getAll(),
           customersApi.getAll(),
@@ -374,7 +408,6 @@ export default function AgendaGrid() {
           caixaApi.getAll()
         ])
 
-        setAppointments(appts || [])
         setServices(srvs || [])
         if (loadedBarbers) {
           setBarbers(loadedBarbers)
@@ -489,21 +522,12 @@ export default function AgendaGrid() {
     setProductsList(prods || [])
   }
 
-  // Polling em tempo real
+  // Atualização em tempo real via Supabase Realtime (com debounce e fallback suave)
   useEffect(() => {
     if (!user || !isRealtimeEnabled) return
 
-    const interval = setInterval(async () => {
-      try {
-        const appts = await appointmentsApi.getAll()
-        setAppointments(appts || [])
-      } catch (err) {
-        console.error("Erro no polling realtime da agenda grid:", err)
-      }
-    }, 5000)
-
-    return () => clearInterval(interval)
-  }, [user, isRealtimeEnabled])
+    return appointmentsApi.subscribeToChanges(() => reloadAppointments())
+  }, [user, isRealtimeEnabled, reloadAppointments])
 
   // Fechar dropdown de clientes ao clicar fora
   useEffect(() => {
@@ -745,8 +769,7 @@ export default function AgendaGrid() {
       setIsBloqueioModalOpen(false)
       setSelectedBloqueio(null)
 
-      const appts = await appointmentsApi.getAll()
-      setAppointments(appts || [])
+      await reloadAppointments()
     } catch (err) {
       setError(err.message)
     } finally {
@@ -984,8 +1007,7 @@ export default function AgendaGrid() {
       setIsRecurring(false)
 
       // Atualizar lista
-      const appts = await appointmentsApi.getAll()
-      setAppointments(appts || [])
+      await reloadAppointments()
     } catch (err) {
       setError(err.message || "Erro de conexão ao salvar agendamento.")
     } finally {
@@ -1024,7 +1046,7 @@ export default function AgendaGrid() {
       setEditingAppointmentId(null)
 
       const [appts, updatedCaixa] = await Promise.all([
-        appointmentsApi.getAll(),
+        appointmentsApi.getAll(getGridDateRange(selectedMonthRef.current)),
         caixaApi.getAll()
       ])
       setAppointments(appts || [])
@@ -1048,8 +1070,7 @@ export default function AgendaGrid() {
       setIsAppointmentModalOpen(false)
       setEditingAppointmentId(null)
 
-      const appts = await appointmentsApi.getAll()
-      setAppointments(appts || [])
+      await reloadAppointments()
     } catch (err) {
       setError(err.message)
     } finally {

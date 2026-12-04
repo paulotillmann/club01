@@ -438,17 +438,26 @@ export const appointmentsApi = {
     return data || []
   },
 
-  async getAll() {
-    const { data, error } = await supabase
+  async getAll({ startDate = null, endDate = null } = {}) {
+    let query = supabase
       .from("appointments")
       .select(`
         *,
-        customers (id, name, phone, photo),
-        barbers (id, name, photo),
+        customers (id, name, phone),
+        barbers (id, name),
         services!appointments_service_id_fkey (id, name, price, duration_minutes),
-        appointment_services (services (*))
+        appointment_services (services (id, name, price, duration_minutes))
       `)
       .order("appointment_time", { ascending: false })
+
+    if (startDate) {
+      query = query.gte("appointment_time", startDate)
+    }
+    if (endDate) {
+      query = query.lte("appointment_time", endDate)
+    }
+
+    const { data, error } = await query
     if (error) throw new Error(error.message)
 
     return (data || []).map(a => {
@@ -470,7 +479,7 @@ export const appointmentsApi = {
         client_name: a.customers?.name || "Cliente",
         phone: clientPhone,
         client_phone: clientPhone,
-        client_photo: a.customers?.photo || null,
+        client_photo: null,
         barber_name: a.barbers?.name || "Profissional",
         service_ids: serviceIdsList.join(","),
         service_ids_list: serviceIdsList,
@@ -483,6 +492,78 @@ export const appointmentsApi = {
         multiple_services: multipleServices
       }
     })
+  },
+
+  subscribeToChanges(onRefresh, { debounceMs = 600, fallbackIntervalMs = 60000 } = {}) {
+    let timer = null
+    let inFlight = false
+    let pendingWhileInFlight = false
+    let isSubscribed = false
+    let disposed = false
+
+    const triggerRefresh = async () => {
+      if (disposed) return
+      if (inFlight) {
+        pendingWhileInFlight = true
+        return
+      }
+      inFlight = true
+      try {
+        await onRefresh()
+      } catch (err) {
+        console.error("Erro ao atualizar agendamentos em tempo real:", err)
+      } finally {
+        inFlight = false
+        if (pendingWhileInFlight && !disposed) {
+          pendingWhileInFlight = false
+          scheduleRefresh()
+        }
+      }
+    }
+
+    const scheduleRefresh = () => {
+      if (disposed) return
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => {
+        timer = null
+        triggerRefresh()
+      }, debounceMs)
+    }
+
+    const channelName = `appointments-rt-${Math.random().toString(36).slice(2, 10)}`
+    const channel = supabase
+      .channel(channelName)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "appointments" },
+        () => {
+          scheduleRefresh()
+        }
+      )
+      .subscribe((status) => {
+        isSubscribed = status === "SUBSCRIBED"
+      })
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        scheduleRefresh()
+      }
+    }
+    document.addEventListener("visibilitychange", handleVisibilityChange)
+
+    const fallbackInterval = setInterval(() => {
+      if (!document.hidden && !isSubscribed) {
+        triggerRefresh()
+      }
+    }, fallbackIntervalMs)
+
+    return () => {
+      disposed = true
+      if (timer) clearTimeout(timer)
+      clearInterval(fallbackInterval)
+      document.removeEventListener("visibilitychange", handleVisibilityChange)
+      supabase.removeChannel(channel)
+    }
   },
 
   async bookAtomic({ clientId, barberId, serviceId, appointmentTime, serviceIds = null }) {

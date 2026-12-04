@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from "react"
+import React, { useState, useEffect, useRef, useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../context/AuthContext.jsx"
 import { appointmentsApi, servicesApi, barbersApi, customersApi } from "../lib/api.js"
@@ -6,6 +6,16 @@ import { formatPhoneNumber } from "../lib/phone.js"
 import { Calendar as CalendarIcon, Clock, User, Plus, AlertTriangle, CheckCircle2, Check, Search, UserPlus, X, Trash2, Edit3, UserX, RotateCcw, Radio, ReceiptText } from "lucide-react"
 import Sidebar from "../components/Sidebar.jsx"
 import CaixaEntryModal from "../components/CaixaEntryModal.jsx"
+
+const getCalendarDateRange = (year, month) => {
+  const startObj = new Date(year, month - 1, 1)
+  const endObj = new Date(year, month + 2, 0)
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`
+  return {
+    startDate: `${fmt(startObj)}T00:00`,
+    endDate: `${fmt(endObj)}T23:59`
+  }
+}
 
 export default function Agenda() {
   const { user, token } = useAuth()
@@ -75,6 +85,32 @@ export default function Agenda() {
     "Dom", "Seg", "Ter", "Qua", "Qui", "Sex", "Sáb"
   ]
 
+  const calendarWindowRef = useRef({ year: calendarYear, month: calendarMonth })
+
+  const reloadAppointments = useCallback(async (year = calendarWindowRef.current.year, month = calendarWindowRef.current.month) => {
+    const apptData = await appointmentsApi.getAll(getCalendarDateRange(year, month))
+    setAppointments(apptData || [])
+  }, [])
+
+  useEffect(() => {
+    calendarWindowRef.current = { year: calendarYear, month: calendarMonth }
+    if (!user) return
+
+    let cancelled = false
+    appointmentsApi
+      .getAll(getCalendarDateRange(calendarYear, calendarMonth))
+      .then((apptData) => {
+        if (!cancelled) setAppointments(apptData || [])
+      })
+      .catch((err) => {
+        console.error("Erro ao carregar agendamentos do período:", err)
+      })
+
+    return () => {
+      cancelled = true
+    }
+  }, [user, calendarYear, calendarMonth])
+
   useEffect(() => {
     if (!user) {
       navigate("/login")
@@ -83,14 +119,12 @@ export default function Agenda() {
 
     async function fetchData() {
       try {
-        const [apptData, srvData, barbData, custData] = await Promise.all([
-          appointmentsApi.getAll().catch(() => []),
+        const [srvData, barbData, custData] = await Promise.all([
           servicesApi.getAll().catch(() => []),
           barbersApi.getAll().catch(() => []),
           customersApi.getAll().catch(() => [])
         ])
 
-        setAppointments(apptData || [])
         setServices(srvData || [])
         setBarbers(barbData || [])
         setCustomers(custData || [])
@@ -102,21 +136,12 @@ export default function Agenda() {
     fetchData()
   }, [user, navigate])
 
-  // Atualização em tempo real (Realtime polling) para a tabela de agendamentos
+  // Atualização em tempo real via Supabase Realtime (com debounce e fallback suave)
   useEffect(() => {
     if (!user || !isRealtimeEnabled) return
 
-    const interval = setInterval(async () => {
-      try {
-        const apptData = await appointmentsApi.getAll()
-        setAppointments(apptData || [])
-      } catch (err) {
-        console.error("Erro ao atualizar agendamentos em tempo real:", err)
-      }
-    }, 5000)
-
-    return () => clearInterval(interval)
-  }, [user, isRealtimeEnabled])
+    return appointmentsApi.subscribeToChanges(() => reloadAppointments())
+  }, [user, isRealtimeEnabled, reloadAppointments])
 
   // Fechar dropdown de busca ao clicar fora
   useEffect(() => {
@@ -388,8 +413,7 @@ export default function Agenda() {
       setIsNewAppointmentModalOpen(false)
       setEditingAppointmentId(null)
 
-      const apptData = await appointmentsApi.getAll()
-      setAppointments(apptData || [])
+      await reloadAppointments()
     } catch (err) {
       setError(err.message)
     } finally {
@@ -408,8 +432,7 @@ export default function Agenda() {
       setIsNewAppointmentModalOpen(false)
       setEditingAppointmentId(null)
 
-      const apptData = await appointmentsApi.getAll()
-      setAppointments(apptData || [])
+      await reloadAppointments()
     } catch (err) {
       setError(err.message)
     } finally {
@@ -484,8 +507,7 @@ export default function Agenda() {
       setIsNewAppointmentModalOpen(false)
       setError("")
 
-      const apptData = await appointmentsApi.getAll()
-      setAppointments(apptData || [])
+      await reloadAppointments()
     } catch (err) {
       setError(err.message || "Erro de conexão ao realizar agendamento.")
     } finally {
@@ -869,7 +891,7 @@ export default function Agenda() {
                         }`}
                       title={
                         isRealtimeEnabled
-                          ? "Realtime Ativo (Atualizando agendamentos a cada 5s). Clique para pausar."
+                          ? "Realtime Ativo (Atualização automática via WebSocket). Clique para pausar."
                           : "Realtime Pausado. Clique para ativar."
                       }
                     >
