@@ -2,9 +2,21 @@ import React, { useState, useEffect } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../context/AuthContext.jsx"
 import { settingsApi, usersApi, whatsappLogsApi, whatsappConfigApi } from "../lib/api.js"
-import { Settings, ShieldAlert, AlertTriangle, CheckCircle2, Pencil, Trash2, MessageSquare, Clock, ShieldCheck, Smartphone } from "lucide-react"
+import { Settings, ShieldAlert, AlertTriangle, CheckCircle2, Pencil, Trash2, MessageSquare, Clock, ShieldCheck, Smartphone, CalendarDays } from "lucide-react"
 import Sidebar from "../components/Sidebar.jsx"
 import WhatsappAiAgentSection from "../components/WhatsappAiAgentSection.jsx"
+import {
+  WEEK_DAYS_META,
+  getCachedBusinessHours,
+  saveCachedBusinessHours,
+  normalizeBusinessHours,
+  formatBusinessHoursSummary,
+  getHalfHourOptions,
+  timeToMinutes,
+  toSettingsPayload
+} from "../lib/businessHours.js"
+
+const HALF_HOUR_OPTIONS = getHalfHourOptions(5, 23)
 
 export default function Configuracoes() {
   const { user } = useAuth()
@@ -50,10 +62,23 @@ export default function Configuracoes() {
   const [shopName, setShopName] = useState(() => localStorage.getItem("shopName") || "CLUB 01 Barber Studio")
   const [shopAddress, setShopAddress] = useState(() => localStorage.getItem("shopAddress") || "Av. Senador Melo Viana, 709 - Goiás, Araguari/MG")
   const [shopPhone, setShopPhone] = useState(() => localStorage.getItem("shopPhone") || "(34) 99868-4036")
-  const [shopOpenHours, setShopOpenHours] = useState(() => localStorage.getItem("shopOpenHours") || "Seg - Sex: 09:00 - 20:00 | Sábado: 08:00 - 19:00")
+  const [businessHours, setBusinessHours] = useState(() => getCachedBusinessHours())
   const [inactivityMinutes, setInactivityMinutes] = useState(() => localStorage.getItem("inactivityMinutes") || "5")
   const [minLeadTimeMinutes, setMinLeadTimeMinutes] = useState(() => localStorage.getItem("minLeadTimeMinutes") || "30")
+  const [settingsError, setSettingsError] = useState("")
   const [settingsSuccess, setSettingsSuccess] = useState("")
+
+  const shopOpenHoursPreview = formatBusinessHoursSummary(businessHours)
+
+  const toggleBusinessDay = (dayId) => {
+    setBusinessHours(prev => {
+      const exists = prev.businessDays.includes(dayId)
+      const nextDays = exists
+        ? prev.businessDays.filter(d => d !== dayId)
+        : [...prev.businessDays, dayId]
+      return { ...prev, businessDays: nextDays }
+    })
+  }
 
   useEffect(() => {
     if (!user) {
@@ -68,7 +93,7 @@ export default function Configuracoes() {
 
     async function loadSettings() {
       try {
-        const data = await settingsApi.get()
+        const data = await settingsApi.getAll()
         if (data) {
           if (data.min_lead_time_minutes !== undefined) {
             setMinLeadTimeMinutes(String(data.min_lead_time_minutes))
@@ -86,8 +111,17 @@ export default function Configuracoes() {
             setShopPhone(data.shop_phone)
             localStorage.setItem("shopPhone", data.shop_phone)
           }
-          if (data.shop_open_hours) {
-            setShopOpenHours(data.shop_open_hours)
+          const hasStructuredHours =
+            data.business_days !== undefined ||
+            data.weekday_open_time !== undefined ||
+            data.weekday_close_time !== undefined ||
+            data.weekend_open_time !== undefined ||
+            data.weekend_close_time !== undefined
+          if (hasStructuredHours) {
+            const normalized = normalizeBusinessHours(data)
+            setBusinessHours(normalized)
+            saveCachedBusinessHours(normalized)
+          } else if (data.shop_open_hours) {
             localStorage.setItem("shopOpenHours", data.shop_open_hours)
           }
           if (data.inactivity_minutes) {
@@ -279,12 +313,34 @@ export default function Configuracoes() {
 
   const handleSaveSettings = async (e) => {
     e.preventDefault()
+    setSettingsError("")
     setSettingsSuccess("")
+
+    if (!businessHours.businessDays.length) {
+      setSettingsError("Selecione pelo menos um dia útil de atendimento.")
+      return
+    }
+
+    const wdOpen = timeToMinutes(businessHours.weekdayOpen)
+    const wdClose = timeToMinutes(businessHours.weekdayClose)
+    if (wdOpen >= wdClose) {
+      setSettingsError("Nos dias úteis (Seg–Sex), o horário de abertura deve ser menor que o de fechamento.")
+      return
+    }
+
+    const weOpen = timeToMinutes(businessHours.weekendOpen)
+    const weClose = timeToMinutes(businessHours.weekendClose)
+    if (weOpen >= weClose) {
+      setSettingsError("No fim de semana (Sáb/Dom), o horário de abertura deve ser menor que o de fechamento.")
+      return
+    }
+
+    const hoursPayload = toSettingsPayload(businessHours)
+    saveCachedBusinessHours(businessHours)
     
     localStorage.setItem("shopName", shopName)
     localStorage.setItem("shopAddress", shopAddress)
     localStorage.setItem("shopPhone", shopPhone)
-    localStorage.setItem("shopOpenHours", shopOpenHours)
     localStorage.setItem("inactivityMinutes", inactivityMinutes || "5")
     localStorage.setItem("minLeadTimeMinutes", minLeadTimeMinutes || "30")
 
@@ -296,12 +352,13 @@ export default function Configuracoes() {
         shop_name: shopName,
         shop_address: shopAddress,
         shop_phone: shopPhone,
-        shop_open_hours: shopOpenHours,
         inactivity_minutes: Number(inactivityMinutes) || 5,
-        min_lead_time_minutes: Number(minLeadTimeMinutes) || 30
+        min_lead_time_minutes: Number(minLeadTimeMinutes) || 30,
+        ...hoursPayload
       })
     } catch {
-      // offline/error handling silencioso
+      setSettingsError("Configurações salvas localmente, mas houve erro ao sincronizar com o servidor.")
+      return
     }
     
     setSettingsSuccess("Configurações gerais salvas com sucesso!")
@@ -433,6 +490,13 @@ export default function Configuracoes() {
                   Configure os dados principais da barbearia apresentados no dashboard do cliente.
                 </p>
 
+                {settingsError && (
+                  <div className="flex items-center gap-3 bg-destructive/10 border border-destructive/20 text-destructive text-xs rounded-xl p-3">
+                    <AlertTriangle size={16} className="shrink-0" />
+                    <span>{settingsError}</span>
+                  </div>
+                )}
+
                 {settingsSuccess && (
                   <div className="flex items-center gap-3 bg-green-500/10 border border-green-500/20 text-green-400 text-xs rounded-xl p-3 animate-scale-in">
                     <CheckCircle2 size={16} className="shrink-0" />
@@ -477,16 +541,111 @@ export default function Configuracoes() {
                     />
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground">Horários de Funcionamento</label>
-                    <input
-                      type="text"
-                      required
-                      value={shopOpenHours}
-                      onChange={(e) => setShopOpenHours(e.target.value)}
-                      placeholder="Ex: Seg - Sex: 09:00 - 20:00 | Sábado: 08:00 - 19:00"
-                      className="w-full bg-background border border-border focus:border-primary rounded-xl py-2.5 px-3 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary transition-all"
-                    />
+                  <div className="space-y-3 rounded-xl border border-border/80 bg-background/25 p-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[10px] font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                        <CalendarDays size={12} className="text-primary" /> Dias Úteis de Atendimento
+                      </label>
+                      <span className="text-[9px] text-muted-foreground">Online</span>
+                    </div>
+
+                    <div className="grid grid-cols-7 gap-1.5">
+                      {WEEK_DAYS_META.map((day) => {
+                        const isActive = businessHours.businessDays.includes(day.id)
+                        return (
+                          <button
+                            key={day.id}
+                            type="button"
+                            onClick={() => toggleBusinessDay(day.id)}
+                            title={day.full}
+                            aria-pressed={isActive}
+                            className={`py-2 px-1 rounded-lg text-[10px] font-bold uppercase tracking-wide border transition-all cursor-pointer ${
+                              isActive
+                                ? "bg-primary text-primary-foreground border-primary shadow-sm"
+                                : "bg-background/60 text-muted-foreground border-border hover:border-primary/40 hover:text-foreground"
+                            }`}
+                          >
+                            {day.short}
+                          </button>
+                        )
+                      })}
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                      <div className="space-y-1.5">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-foreground block">
+                          Dias Úteis (Seg - Sex)
+                        </span>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[9px] text-muted-foreground uppercase block mb-0.5">Abertura</label>
+                            <select
+                              value={businessHours.weekdayOpen}
+                              onChange={(e) => setBusinessHours(prev => ({ ...prev, weekdayOpen: e.target.value }))}
+                              className="w-full bg-background border border-border focus:border-primary rounded-lg py-2 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+                            >
+                              {HALF_HOUR_OPTIONS.map(opt => (
+                                <option key={`wd-open-${opt}`} value={opt}>{opt}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-[9px] text-muted-foreground uppercase block mb-0.5">Fechamento</label>
+                            <select
+                              value={businessHours.weekdayClose}
+                              onChange={(e) => setBusinessHours(prev => ({ ...prev, weekdayClose: e.target.value }))}
+                              className="w-full bg-background border border-border focus:border-primary rounded-lg py-2 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+                            >
+                              {HALF_HOUR_OPTIONS.map(opt => (
+                                <option key={`wd-close-${opt}`} value={opt}>{opt}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-foreground block">
+                          Sábado {businessHours.businessDays.includes(0) ? "e Domingo" : "(Fim de Semana)"}
+                        </span>
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[9px] text-muted-foreground uppercase block mb-0.5">Abertura</label>
+                            <select
+                              value={businessHours.weekendOpen}
+                              onChange={(e) => setBusinessHours(prev => ({ ...prev, weekendOpen: e.target.value }))}
+                              className="w-full bg-background border border-border focus:border-primary rounded-lg py-2 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+                            >
+                              {HALF_HOUR_OPTIONS.map(opt => (
+                                <option key={`we-open-${opt}`} value={opt}>{opt}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-[9px] text-muted-foreground uppercase block mb-0.5">Fechamento</label>
+                            <select
+                              value={businessHours.weekendClose}
+                              onChange={(e) => setBusinessHours(prev => ({ ...prev, weekendClose: e.target.value }))}
+                              className="w-full bg-background border border-border focus:border-primary rounded-lg py-2 px-2 text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary cursor-pointer"
+                            >
+                              {HALF_HOUR_OPTIONS.map(opt => (
+                                <option key={`we-close-${opt}`} value={opt}>{opt}</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="pt-2 border-t border-border/50 space-y-1">
+                      <span className="text-[9px] font-bold uppercase tracking-wider text-muted-foreground block">
+                        Prévia de Exibição (gerada automaticamente)
+                      </span>
+                      <p className="text-xs font-semibold text-foreground">{shopOpenHoursPreview}</p>
+                      <p className="text-[10px] text-muted-foreground leading-relaxed">
+                        Dias desmarcados ficam fechados no agendamento online. A equipe interna mantém fechamento estendido (+3h nos dias úteis e +2h no fim de semana) e pode agendar em dias desmarcados se necessário.
+                      </p>
+                    </div>
                   </div>
 
                   <div className="space-y-1">

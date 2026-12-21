@@ -8,8 +8,16 @@ import {
   customersApi,
   productsApi,
   salesApi,
-  caixaApi
+  caixaApi,
+  settingsApi
 } from "../lib/api.js"
+import {
+  getCachedBusinessHours,
+  saveCachedBusinessHours,
+  normalizeBusinessHours,
+  getDayHours,
+  generateTimeSlots
+} from "../lib/businessHours.js"
 import { formatPhoneNumber } from "../lib/phone.js"
 import {
   Calendar as CalendarIcon,
@@ -232,19 +240,23 @@ export default function AgendaGrid() {
   const [cancelReason, setCancelReason] = useState("")
   const [cancelSubmitting, setCancelSubmitting] = useState(false)
   const [cancelError, setCancelError] = useState("")
+  const [businessHours, setBusinessHours] = useState(() => getCachedBusinessHours())
+
+  useEffect(() => {
+    const handleStorageUpdate = () => setBusinessHours(getCachedBusinessHours())
+    window.addEventListener("storage", handleStorageUpdate)
+    window.addEventListener("storage_settings_updated", handleStorageUpdate)
+    return () => {
+      window.removeEventListener("storage", handleStorageUpdate)
+      window.removeEventListener("storage_settings_updated", handleStorageUpdate)
+    }
+  }, [])
 
   const getAvailableCancelTimeSlots = (dateString, isEnd = false) => {
     const slots = getTimeSlots(dateString)
-    const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-
-    let closingTime = isStaff ? "23:00" : "20:00"
-    if (dateString) {
-      const dateParts = dateString.split("-")
-      if (dateParts.length === 3) {
-        const dateObj = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-        if (dateObj.getDay() === 6) closingTime = isStaff ? "21:00" : "19:00"
-      }
-    }
+    const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
+    const dayInfo = getDayHours(dateString, businessHours, isStaff)
+    const closingTime = dayInfo ? dayInfo.effectiveCloseTime : (isStaff ? "23:00" : "20:00")
 
     if (!dateString) return isEnd ? [...slots, closingTime] : slots
 
@@ -280,17 +292,11 @@ export default function AgendaGrid() {
     setCancelStartTime(safeStart)
 
     // Calcular o próximo slot (30 min a mais) como término padrão
-    const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
+    const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
     const [h, m] = String(safeStart).split(":").map(Number)
     let endMin = h * 60 + m + 30
-    let maxClosingMin = isStaff ? 23 * 60 : 20 * 60
-    if (selectedDate) {
-      const dateParts = selectedDate.split("-")
-      if (dateParts.length === 3) {
-        const dateObj = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-        if (dateObj.getDay() === 6) maxClosingMin = isStaff ? 21 * 60 : 19 * 60
-      }
-    }
+    const dayInfo = getDayHours(selectedDate, businessHours, isStaff)
+    const maxClosingMin = dayInfo ? dayInfo.effectiveCloseMinutes : (isStaff ? 23 * 60 : 20 * 60)
     if (endMin > maxClosingMin) endMin = maxClosingMin
     const endH = String(Math.floor(endMin / 60)).padStart(2, "0")
     const endM = String(endMin % 60).padStart(2, "0")
@@ -399,14 +405,27 @@ export default function AgendaGrid() {
 
     async function fetchData() {
       try {
-        const [srvs, loadedBarbers, custs, prodsData, sales, cData] = await Promise.all([
+        const [srvs, loadedBarbers, custs, prodsData, sales, cData, cfgData] = await Promise.all([
           servicesApi.getAll(),
           barbersApi.getAll(),
           customersApi.getAll(),
           productsApi.getAll(),
           salesApi.getAll(),
-          caixaApi.getAll()
+          caixaApi.getAll(),
+          settingsApi.getAll().catch(() => ({}))
         ])
+
+        if (cfgData && (
+          cfgData.business_days !== undefined ||
+          cfgData.weekday_open_time !== undefined ||
+          cfgData.weekday_close_time !== undefined ||
+          cfgData.weekend_open_time !== undefined ||
+          cfgData.weekend_close_time !== undefined
+        )) {
+          const norm = normalizeBusinessHours(cfgData)
+          setBusinessHours(norm)
+          saveCachedBusinessHours(norm)
+        }
 
         setServices(srvs || [])
         if (loadedBarbers) {
@@ -571,23 +590,8 @@ export default function AgendaGrid() {
 
   // Obter horários disponíveis do dia
   const getTimeSlots = (dateString) => {
-    if (!dateString) return []
-    const dateParts = dateString.split("-")
-    const date = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-    const dayOfWeek = date.getDay()
-
-    if (dayOfWeek === 0) return []
-
-    const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-    const slots = []
-    let startHour = dayOfWeek === 6 ? 8 : 9
-    let endHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
-
-    for (let h = startHour; h < endHour; h++) {
-      slots.push(`${String(h).padStart(2, "0")}:00`)
-      slots.push(`${String(h).padStart(2, "0")}:30`)
-    }
-    return slots
+    const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
+    return generateTimeSlots(dateString, businessHours, isStaff)
   }
 
   const isTimeSlotPast = (dateString, timeString) => {
@@ -635,16 +639,12 @@ export default function AgendaGrid() {
     const requestedDuration = selectedServices.length > 0 ? totalDurationMinutes : 30
     const slotEndMinutes = slotStartMinutes + requestedDuration
 
-    // Verificar se ultrapassa o horário de funcionamento da barbearia
-    const dateParts = dateString.split("-")
-    if (dateParts.length === 3) {
-      const dateObj = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-      const dayOfWeek = dateObj.getDay()
-      if (dayOfWeek === 0) return true // Domingo fechado
-      const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-      const closingHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
-      const closingMinutes = closingHour * 60
-      if (slotEndMinutes > closingMinutes) return true
+    // Verificar se ultrapassa o horário de funcionamento da barbearia (equipe interna mantém fechamento estendido e dias desmarcados liberados)
+    const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
+    const dayInfo = getDayHours(dateString, businessHours, isStaff)
+    if (dayInfo) {
+      if (!isStaff && !dayInfo.isOpen) return true
+      if (slotEndMinutes > dayInfo.effectiveCloseMinutes) return true
     }
 
     return appointments.some((appt) => {
@@ -1165,17 +1165,12 @@ export default function AgendaGrid() {
             <p className="text-xs text-muted-foreground mt-1">
               {(() => {
                 if (!selectedDate) return "Visão em grade de horários organizados por colunas de barbeiro."
-                const dateParts = selectedDate.split("-")
-                const d = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-                const day = d.getDay()
-                if (day === 0) return "Barbearia fechada aos domingos."
-                const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-                if (day === 6) {
-                  const closingSabText = isStaff ? "21h" : "19h"
-                  return `Visão em grade de horários de sábado (08h às ${closingSabText}) organizados por colunas de barbeiro.`
-                }
-                const closingText = isStaff ? "23h" : "20h"
-                return `Visão em grade de horários (09h às ${closingText}) organizados por colunas de barbeiro.`
+                const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
+                const info = getDayHours(selectedDate, businessHours, isStaff)
+                if (!info) return "Visão em grade de horários organizados por colunas de barbeiro."
+                if (!info.isOpen && !isStaff) return `Barbearia fechada neste dia (${info.dayName}).`
+                const closedBadge = !info.isOpen ? " (fechado para agendamento online)" : ""
+                return `Visão em grade de horários (${info.openTime} às ${info.effectiveCloseTime}) organizados por colunas de barbeiro${closedBadge}.`
               })()}
             </p>
           </div>
@@ -1281,6 +1276,7 @@ export default function AgendaGrid() {
                 selectedDate={selectedDate}
                 isMobile={isMobile}
                 userRole={user?.role}
+                businessHours={businessHours}
                 onSelectSlot={handleSelectSlot}
                 onCancelSlot={handleOpenCancelRangeModal}
                 onSelectAppointment={handleSelectAppointment}
@@ -1704,7 +1700,7 @@ export default function AgendaGrid() {
                   ) : getTimeSlots(selectedDate).length === 0 ? (
                     <div className="h-44 flex items-center justify-center p-3 bg-destructive/5 border border-destructive/20 rounded-xl">
                       <p className="text-xs text-destructive font-bold text-center">
-                        Barbearia fechada neste dia (Domingo).
+                        Barbearia fechada neste dia.
                       </p>
                     </div>
                   ) : (

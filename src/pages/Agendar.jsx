@@ -2,6 +2,15 @@ import React, { useState, useEffect } from "react"
 import { Link } from "react-router-dom"
 import { useAuth } from "../context/AuthContext.jsx"
 import { servicesApi, barbersApi, appointmentsApi, settingsApi } from "../lib/api.js"
+import {
+  getCachedBusinessHours,
+  saveCachedBusinessHours,
+  normalizeBusinessHours,
+  getDayHours,
+  generateTimeSlots,
+  isDayOpen,
+  FULL_NAME_BY_DOW
+} from "../lib/businessHours.js"
 import { Calendar as CalendarIcon, Clock, User, Scissors, Star, ArrowLeft, CheckCircle2, AlertTriangle, CalendarDays, MessageCircle, Phone, ChevronLeft, ChevronRight } from "lucide-react"
 
 export default function Agendar() {
@@ -39,14 +48,16 @@ export default function Agendar() {
     const cached = localStorage.getItem("minLeadTimeMinutes")
     return cached !== null && !isNaN(Number(cached)) ? Number(cached) : 30
   })
+  const [businessHours, setBusinessHours] = useState(() => getCachedBusinessHours())
 
-  // Sincronizar parâmetro de antecedência se atualizado no localStorage ou evento
+  // Sincronizar parâmetros se atualizados no localStorage ou evento
   useEffect(() => {
     const handleStorageUpdate = () => {
       const cached = localStorage.getItem("minLeadTimeMinutes")
       if (cached !== null && !isNaN(Number(cached))) {
         setMinLeadTimeMinutes(Number(cached))
       }
+      setBusinessHours(getCachedBusinessHours())
     }
     window.addEventListener("storage", handleStorageUpdate)
     window.addEventListener("storage_settings_updated", handleStorageUpdate)
@@ -87,6 +98,17 @@ export default function Agendar() {
             localStorage.setItem("minLeadTimeMinutes", String(minutes))
           }
         }
+        if (cfgData && (
+          cfgData.business_days !== undefined ||
+          cfgData.weekday_open_time !== undefined ||
+          cfgData.weekday_close_time !== undefined ||
+          cfgData.weekend_open_time !== undefined ||
+          cfgData.weekend_close_time !== undefined
+        )) {
+          const norm = normalizeBusinessHours(cfgData)
+          setBusinessHours(norm)
+          saveCachedBusinessHours(norm)
+        }
       } catch (err) {
         console.error("Erro ao carregar dados:", err)
       } finally {
@@ -113,24 +135,9 @@ export default function Agendar() {
     return `(${phoneNumber.slice(0, 2)}) ${phoneNumber.slice(2, 7)}-${phoneNumber.slice(7, 11)}`
   }
 
-  // Gerar horários dinâmicos com base na data (dia da semana)
+  // Gerar horários dinâmicos com base nos dias úteis e horários configurados
   const getTimeSlots = (dateString) => {
-    if (!dateString) return []
-    const dateParts = dateString.split("-")
-    const date = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-    const dayOfWeek = date.getDay() // 0 = Domingo, 1 = Segunda, ..., 6 = Sábado
-
-    if (dayOfWeek === 0) return [] // Domingo fechado
-
-    const slots = []
-    const startHour = dayOfWeek === 6 ? 8 : 9
-    const endHour = dayOfWeek === 6 ? 19 : 20 // Horários: Seg-Sex das 09:00 às 20:00, Sábados das 08:00 às 19:00
-
-    for (let h = startHour; h < endHour; h++) {
-      slots.push(`${String(h).padStart(2, '0')}:00`)
-      slots.push(`${String(h).padStart(2, '0')}:30`)
-    }
-    return slots
+    return generateTimeSlots(dateString, businessHours, false)
   }
 
   // Verificar se o horário possui antecedência mínima para agendamentos imediatos
@@ -174,19 +181,15 @@ export default function Agendar() {
     const requestedDuration = selectedServices.length > 0 ? totalDurationMinutes : 30
     const slotEndMinutes = slotStartMinutes + requestedDuration
 
-    let closingHour = 20
-    if (dateString) {
-      const dateParts = dateString.split("-")
-      if (dateParts.length === 3) {
-        const dateObj = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-        if (dateObj.getDay() === 6) closingHour = 19
-      }
+    const dayInfo = getDayHours(dateString, businessHours, false)
+    if (!dayInfo || !dayInfo.isOpen) {
+      return `Barbearia fechada neste dia${dayInfo?.dayName ? ` (${dayInfo.dayName})` : ""}.`
     }
-    const closingMinutes = closingHour * 60
+    const closingMinutes = dayInfo.effectiveCloseMinutes
     if (slotEndMinutes > closingMinutes) {
       const endH = String(Math.floor(slotEndMinutes / 60)).padStart(2, '0')
       const endM = String(slotEndMinutes % 60).padStart(2, '0')
-      return `O(s) serviço(s) selecionado(s) possuem duração total de ${requestedDuration} min. Iniciando às ${timeString}, o atendimento terminaria às ${endH}:${endM}, ultrapassando o horário de encerramento das ${closingHour}:00.`
+      return `O(s) serviço(s) selecionado(s) possuem duração total de ${requestedDuration} min. Iniciando às ${timeString}, o atendimento terminaria às ${endH}:${endM}, ultrapassando o horário de encerramento das ${dayInfo.effectiveCloseTime}.`
     }
 
     // 2. Verificar conflitos com agendamentos ou bloqueios existentes
@@ -271,14 +274,14 @@ export default function Agendar() {
       const currentDate = new Date(calendarYear, calendarMonth, day)
       const dateString = `${calendarYear}-${String(calendarMonth + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`
       const isPast = currentDate < today
-      const isSunday = currentDate.getDay() === 0
+      const isClosedDay = !isDayOpen(currentDate, businessHours)
       const isSelected = selectedDate === dateString
 
       days.push(
         <button
           key={`day-${day}`}
           type="button"
-          disabled={isPast || isSunday}
+          disabled={isPast || isClosedDay}
           onClick={() => {
             setSelectedDate(dateString)
             setSelectedTime("")
@@ -286,7 +289,7 @@ export default function Agendar() {
           className={`w-10 h-10 md:w-11 md:h-11 rounded-xl flex items-center justify-center text-sm font-semibold transition-all cursor-pointer ${
             isSelected
               ? "bg-primary text-primary-foreground font-bold shadow-md scale-105"
-              : isPast || isSunday
+              : isPast || isClosedDay
                 ? "text-muted-foreground/30 cursor-not-allowed"
                 : "hover:bg-muted text-foreground active:scale-95"
           }`}
@@ -761,7 +764,12 @@ export default function Agendar() {
                         </div>
                       ) : getTimeSlots(selectedDate).length === 0 ? (
                         <div className="p-8 text-center border border-dashed border-border rounded-2xl text-destructive text-sm font-medium">
-                          Barbearia fechada neste dia (Domingo). Por favor, selecione outro dia.
+                          {(() => {
+                            const parts = selectedDate.split("-").map(Number)
+                            const dow = parts.length === 3 ? new Date(parts[0], parts[1] - 1, parts[2]).getDay() : null
+                            const dayLabel = dow !== null ? FULL_NAME_BY_DOW[dow] : ""
+                            return `Barbearia fechada neste dia${dayLabel ? ` (${dayLabel})` : ""}. Por favor, selecione outro dia.`
+                          })()}
                         </div>
                       ) : (
                         <div className="space-y-3">

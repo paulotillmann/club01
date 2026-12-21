@@ -1,9 +1,14 @@
 import React, { useState, useEffect, useRef, useMemo } from "react"
 import { Clock, User, Plus, X, ShoppingBag, ReceiptText } from "lucide-react"
+import {
+  getCachedBusinessHours,
+  getDayHours,
+  generateTimeSlots
+} from "../lib/businessHours.js"
 
 /**
  * CEventCalendar2 - Componente de Grade de Agendamentos
- * Disposição: Horários em Linhas (09:00 às 20:00, slots de 30 minutos) x Barbeiros em Colunas.
+ * Disposição: Horários em Linhas (slots de 30 minutos conforme configuração) x Barbeiros em Colunas.
  */
 export default function CEventCalendar2({
   barbers = [],
@@ -13,12 +18,17 @@ export default function CEventCalendar2({
   selectedDate = "",
   isMobile = false,
   userRole = "",
+  businessHours = null,
   onSelectSlot,
   onCancelSlot,
   onSelectAppointment,
   onOpenSaleModal,
   onOpenCaixaModal
 }) {
+  const resolvedBusinessHours = useMemo(
+    () => businessHours || getCachedBusinessHours(),
+    [businessHours]
+  )
   const scrollContainerRef = useRef(null)
   const lastMouseMoveRef = useRef(Date.now())
   const [now, setNow] = useState(new Date())
@@ -61,21 +71,18 @@ export default function CEventCalendar2({
     return null
   }, [selectedDate])
 
-  // Gerar slots de 30 min (Sábado: 08h às 21h equipe / 19h padrão, Seg-Sex: 09h às 23h equipe / 20h padrão, Domingo: Fechado)
+  // Gerar slots de 30 min conforme configuração (equipe interna mantém fechamento estendido e pode agendar em dias desmarcados)
   const isStaff = userRole === "admin" || userRole === "barber" || userRole === "secretario"
 
+  const dayHoursInfo = useMemo(() => {
+    if (!selectedDate) return null
+    return getDayHours(selectedDate, resolvedBusinessHours, isStaff)
+  }, [selectedDate, resolvedBusinessHours, isStaff])
+
   const timeSlots = useMemo(() => {
-    if (dayOfWeek === null || dayOfWeek === 0) return []
-    const slots = []
-    const startHour = dayOfWeek === 6 ? 8 : 9
-    const endHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
-    for (let hour = startHour; hour < endHour; hour++) {
-      const hStr = String(hour).padStart(2, "0")
-      slots.push(`${hStr}:00`)
-      slots.push(`${hStr}:30`)
-    }
-    return slots
-  }, [dayOfWeek, isStaff])
+    if (!selectedDate) return []
+    return generateTimeSlots(selectedDate, resolvedBusinessHours, isStaff)
+  }, [selectedDate, resolvedBusinessHours, isStaff])
 
   // Helper para obter a data atual local no formato YYYY-MM-DD
   const getTodayStr = () => {
@@ -116,9 +123,9 @@ export default function CEventCalendar2({
 
   // Cálculo da posição do horário atual na grade
   const currentMinutes = now.getHours() * 60 + now.getMinutes()
-  const startGridMinutes = (dayOfWeek === 6 ? 8 : 9) * 60
-  const endGridMinutes = (dayOfWeek === 6 ? (isStaff ? 21 : 19) : (isStaff ? 23 : 20)) * 60
-  const isTimeInGridRange = dayOfWeek !== 0 && currentMinutes >= startGridMinutes && currentMinutes <= endGridMinutes
+  const startGridMinutes = dayHoursInfo ? dayHoursInfo.openMinutes : (dayOfWeek === 6 ? 8 : 9) * 60
+  const endGridMinutes = dayHoursInfo ? dayHoursInfo.effectiveCloseMinutes : (dayOfWeek === 6 ? (isStaff ? 21 : 19) : (isStaff ? 23 : 20)) * 60
+  const isTimeInGridRange = timeSlots.length > 0 && currentMinutes >= startGridMinutes && currentMinutes <= endGridMinutes
 
   // Posição no eixo vertical (top) em pixels para a linha do horário atual (medida precisa do DOM)
   const [lineTopPx, setLineTopPx] = useState(null)
@@ -130,9 +137,9 @@ export default function CEventCalendar2({
 
     const d = new Date()
     const currMins = d.getHours() * 60 + d.getMinutes()
-    const startMins = (dayOfWeek === 6 ? 8 : 9) * 60
-    const endMins = (dayOfWeek === 6 ? (isStaff ? 21 : 19) : (isStaff ? 23 : 20)) * 60
-    const inRange = dayOfWeek !== 0 && currMins >= startMins && currMins <= endMins
+    const startMins = dayHoursInfo ? dayHoursInfo.openMinutes : (dayOfWeek === 6 ? 8 : 9) * 60
+    const endMins = dayHoursInfo ? dayHoursInfo.effectiveCloseMinutes : (dayOfWeek === 6 ? (isStaff ? 21 : 19) : (isStaff ? 23 : 20)) * 60
+    const inRange = timeSlots.length > 0 && currMins >= startMins && currMins <= endMins
 
     if (!isToday || !inRange || timeSlots.length === 0) {
       setLineTopPx(null)
@@ -187,7 +194,7 @@ export default function CEventCalendar2({
     const minInto = (currMins - startMins) % 30
     const fallbackTop = 64 + slotIndex * 64 + (minInto / 30) * 64
     setLineTopPx(fallbackTop)
-  }, [dayOfWeek, isToday, timeSlots, isStaff])
+  }, [dayOfWeek, dayHoursInfo, isToday, timeSlots, isStaff])
 
   // Atualizar a posição da linha do horário atual quando necessário
   useEffect(() => {

@@ -14,6 +14,12 @@ import {
 import Logo from "../components/Logo.jsx"
 import { useAuth } from "../context/AuthContext.jsx"
 import { servicesApi, barbersApi, settingsApi } from "../lib/api.js"
+import {
+  formatBusinessHoursSummary,
+  getCachedBusinessHours,
+  normalizeBusinessHours,
+  saveCachedBusinessHours
+} from "../lib/businessHours.js"
 
 const DEFAULT_SERVICES = [
   {
@@ -67,6 +73,7 @@ export default function Home() {
   const [team, setTeam] = useState([])
   const [loadingTeam, setLoadingTeam] = useState(true)
   const [shopAddress, setShopAddress] = useState("")
+  const [shopOpenHours, setShopOpenHours] = useState(() => formatBusinessHoursSummary(getCachedBusinessHours()))
 
   useEffect(() => {
     if (!loading && user) {
@@ -108,6 +115,21 @@ export default function Home() {
         const data = await settingsApi.getAll()
         if (data?.shop_address) {
           setShopAddress(data.shop_address)
+        }
+        if (data) {
+          const hasStructuredHours =
+            data.business_days !== undefined ||
+            data.weekday_open_time !== undefined ||
+            data.weekday_close_time !== undefined ||
+            data.weekend_open_time !== undefined ||
+            data.weekend_close_time !== undefined
+          if (hasStructuredHours) {
+            const norm = normalizeBusinessHours(data)
+            saveCachedBusinessHours(norm)
+            setShopOpenHours(formatBusinessHoursSummary(norm))
+          } else if (data.shop_open_hours) {
+            setShopOpenHours(data.shop_open_hours)
+          }
         }
       } catch (err) {
         console.error("Erro ao carregar configurações na Home:", err)
@@ -406,7 +428,7 @@ export default function Home() {
                   <span>{shopAddress}</span>
                 </p>
               )}
-              <p>Atendimento: Seg - Sex: 09:00 às 20:00 • Sáb: 08:00 às 19:00</p>
+              <p>Atendimento: {shopOpenHours}</p>
             </div>
           </div>
         </div>

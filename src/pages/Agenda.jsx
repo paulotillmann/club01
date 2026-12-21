@@ -1,7 +1,14 @@
 import React, { useState, useEffect, useRef, useCallback } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../context/AuthContext.jsx"
-import { appointmentsApi, servicesApi, barbersApi, customersApi } from "../lib/api.js"
+import { appointmentsApi, servicesApi, barbersApi, customersApi, settingsApi } from "../lib/api.js"
+import {
+  getCachedBusinessHours,
+  saveCachedBusinessHours,
+  normalizeBusinessHours,
+  getDayHours,
+  generateTimeSlots
+} from "../lib/businessHours.js"
 import { formatPhoneNumber } from "../lib/phone.js"
 import { Calendar as CalendarIcon, Clock, User, Plus, AlertTriangle, CheckCircle2, Check, Search, UserPlus, X, Trash2, Edit3, UserX, RotateCcw, Radio, ReceiptText } from "lucide-react"
 import Sidebar from "../components/Sidebar.jsx"
@@ -26,6 +33,17 @@ export default function Agenda() {
   const [barbers, setBarbers] = useState([])
   const [customers, setCustomers] = useState([])
   const [isRealtimeEnabled, setIsRealtimeEnabled] = useState(true)
+  const [businessHours, setBusinessHours] = useState(() => getCachedBusinessHours())
+
+  useEffect(() => {
+    const handleStorageUpdate = () => setBusinessHours(getCachedBusinessHours())
+    window.addEventListener("storage", handleStorageUpdate)
+    window.addEventListener("storage_settings_updated", handleStorageUpdate)
+    return () => {
+      window.removeEventListener("storage", handleStorageUpdate)
+      window.removeEventListener("storage_settings_updated", handleStorageUpdate)
+    }
+  }, [])
 
   // Estados para Modal de Lançamento do Caixa
   const [isCaixaModalOpen, setIsCaixaModalOpen] = useState(false)
@@ -119,15 +137,27 @@ export default function Agenda() {
 
     async function fetchData() {
       try {
-        const [srvData, barbData, custData] = await Promise.all([
+        const [srvData, barbData, custData, cfgData] = await Promise.all([
           servicesApi.getAll().catch(() => []),
           barbersApi.getAll().catch(() => []),
-          customersApi.getAll().catch(() => [])
+          customersApi.getAll().catch(() => []),
+          settingsApi.getAll().catch(() => ({}))
         ])
 
         setServices(srvData || [])
         setBarbers(barbData || [])
         setCustomers(custData || [])
+        if (cfgData && (
+          cfgData.business_days !== undefined ||
+          cfgData.weekday_open_time !== undefined ||
+          cfgData.weekday_close_time !== undefined ||
+          cfgData.weekend_open_time !== undefined ||
+          cfgData.weekend_close_time !== undefined
+        )) {
+          const norm = normalizeBusinessHours(cfgData)
+          setBusinessHours(norm)
+          saveCachedBusinessHours(norm)
+        }
       } catch (err) {
         console.error("Erro ao carregar dados:", err)
       }
@@ -155,23 +185,8 @@ export default function Agenda() {
   }, [])
 
   const getTimeSlots = (dateString) => {
-    if (!dateString) return []
-    const dateParts = dateString.split("-")
-    const date = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-    const dayOfWeek = date.getDay()
-
-    if (dayOfWeek === 0) return []
-
-    const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-    const slots = []
-    let startHour = dayOfWeek === 6 ? 8 : 9
-    let endHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
-
-    for (let h = startHour; h < endHour; h++) {
-      slots.push(`${String(h).padStart(2, '0')}:00`)
-      slots.push(`${String(h).padStart(2, '0')}:30`)
-    }
-    return slots
+    const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
+    return generateTimeSlots(dateString, businessHours, isStaff)
   }
 
   const isTimeSlotPast = (dateString, timeString) => {
@@ -202,16 +217,12 @@ export default function Agenda() {
     const requestedDuration = selectedServices.length > 0 ? totalDurationMinutes : 30
     const slotEndMinutes = slotStartMinutes + requestedDuration
 
-    // Verificar se ultrapassa o horário de funcionamento da barbearia
-    const dateParts = dateString.split("-")
-    if (dateParts.length === 3) {
-      const dateObj = new Date(Number(dateParts[0]), Number(dateParts[1]) - 1, Number(dateParts[2]))
-      const dayOfWeek = dateObj.getDay()
-      if (dayOfWeek === 0) return true // Domingo fechado
-      const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-      const closingHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
-      const closingMinutes = closingHour * 60
-      if (slotEndMinutes > closingMinutes) return true
+    // Verificar se ultrapassa o horário de funcionamento da barbearia (equipe interna mantém fechamento estendido e dias desmarcados liberados)
+    const isStaff = Boolean(user && (user.role === "admin" || user.role === "barber" || user.role === "secretario"))
+    const dayInfo = getDayHours(dateString, businessHours, isStaff)
+    if (dayInfo) {
+      if (!isStaff && !dayInfo.isOpen) return true
+      if (slotEndMinutes > dayInfo.effectiveCloseMinutes) return true
     }
 
     return appointments.some(appt => {
@@ -1421,7 +1432,7 @@ export default function Agenda() {
                 {!selectedDate ? (
                   <p className="text-xs text-muted-foreground">Selecione um dia primeiro.</p>
                 ) : getTimeSlots(selectedDate).length === 0 ? (
-                  <p className="text-xs text-destructive font-bold bg-destructive/5 p-3 rounded-lg border border-destructive/20 text-center">Barbearia fechada neste dia (Domingo).</p>
+                  <p className="text-xs text-destructive font-bold bg-destructive/5 p-3 rounded-lg border border-destructive/20 text-center">Barbearia fechada neste dia.</p>
                 ) : (
                   <div className="grid grid-cols-4 gap-2 max-h-32 overflow-y-auto p-1 bg-background/25 border border-border/40 rounded-xl">
                     {getTimeSlots(selectedDate).map((time) => {
