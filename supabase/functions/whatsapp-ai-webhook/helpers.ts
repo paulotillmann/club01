@@ -452,6 +452,7 @@ export function buildGeminiRequest(params: GeminiPromptParams) {
     "",
     "=== FORMATAÇÃO ===",
     "- Escreva apenas a mensagem pronta para enviar no WhatsApp, sem aspas externas e sem explicações.",
+    `- Ao dar boas-vindas, escreva "ao ${shopName}" (com "ao", nunca "à").`,
     "- O link oficial DEVE aparecer completo e clicável na resposta."
   ].join("\n");
 
@@ -460,8 +461,8 @@ export function buildGeminiRequest(params: GeminiPromptParams) {
     : "Cliente";
 
   const userPrompt = params.messageKind === "audio"
-    ? `${greetingSubject} acabou de enviar uma mensagem de áudio no WhatsApp (não transcrita). Dê boas-vindas à ${shopName}, reconheça educadamente que recebeu o áudio, informe que os agendamentos são feitos pelo link oficial (${bookingUrl}) e diga que se for alguma dúvida específica nossa equipe retornará em breve.`
-    : `${greetingSubject} enviou a seguinte mensagem no WhatsApp:\n"""\n${(params.incomingText || "").trim()}\n"""\nResponda dando boas-vindas à ${shopName} de forma natural e acolhedora, informando o link oficial de agendamento (${bookingUrl}).`;
+    ? `${greetingSubject} acabou de enviar uma mensagem de áudio no WhatsApp (não transcrita). Dê boas-vindas ao ${shopName}, reconheça educadamente que recebeu o áudio, informe que os agendamentos são feitos pelo link oficial (${bookingUrl}) e diga que se for alguma dúvida específica nossa equipe retornará em breve.`
+    : `${greetingSubject} enviou a seguinte mensagem no WhatsApp:\n"""\n${(params.incomingText || "").trim()}\n"""\nResponda dando boas-vindas ao ${shopName} de forma natural e acolhedora, informando o link oficial de agendamento (${bookingUrl}).`;
 
   return {
     system_instruction: {
@@ -512,7 +513,7 @@ export function buildFallbackMessage(fallbackTemplate: string | null | undefined
   const template = (fallbackTemplate || "").trim();
 
   if (!template) {
-    return `Olá! 👋 Seja muito bem-vindo(a) à *${DEFAULT_SHOP_NAME}*! 💈\n\nPara agendar seu horário com praticidade, acesse nosso site oficial:\n${safeUrl}\n\nEsperamos você! ✂️`;
+    return `Olá! 👋 Seja muito bem-vindo(a) ao *${DEFAULT_SHOP_NAME}*! 💈\n\nPara agendar seu horário com praticidade, acesse nosso site oficial:\n${safeUrl}\n\nEsperamos você! ✂️`;
   }
 
   const withReplacement = template.replace(/\{\{\s*booking_url\s*\}\}/gi, safeUrl);
